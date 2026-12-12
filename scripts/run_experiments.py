@@ -41,7 +41,13 @@ def main():
     ap.add_argument("--repeats", type=int, default=5)
     ap.add_argument("--condition-holdout", action="store_true")
     ap.add_argument("--models", choices=["main", "ablation", "all"], default="main")
-    ap.add_argument("--expert", choices=["logreg", "hgb"], default="logreg")
+    ap.add_argument(
+        "--only-model",
+        choices=["early_fusion"],
+        default=None,
+        help="Run only the selected architecture"
+    )
+    ap.add_argument("--expert", choices=["logreg", "hgb", "rf","svm", "extra"], default="logreg")
     ap.add_argument("--no-aug", action="store_true")
     ap.add_argument("--max-folds", type=int, default=0)
     ap.add_argument("--out", required=True)
@@ -53,6 +59,11 @@ def main():
     available = set(np.unique(tables["clean"]["bearing"]))
     models = {"main": model_zoo, "ablation": ablation_zoo,
               "all": lambda k: model_zoo(k) + ablation_zoo(k)}[a.models](a.expert)
+    if a.only_model:
+        models = [m for m in models if m.name == a.only_model]
+
+    if not models:
+        raise SystemExit("No matching model architecture found.")
     if a.protocol == "leaky":
         rows = run_leaky(tables, leaky_splits(tables["clean"]["stem"]), models, use_aug=not a.no_aug)
         return _write(rows, source, a.out)

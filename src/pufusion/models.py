@@ -9,8 +9,14 @@ from __future__ import annotations
 
 import numpy as np
 from scipy.optimize import minimize
-from sklearn.ensemble import HistGradientBoostingClassifier
+from sklearn.ensemble import (
+    HistGradientBoostingClassifier,
+    RandomForestClassifier,
+    ExtraTreesClassifier,
+)
+from sklearn.isotonic import IsotonicRegression
 from sklearn.linear_model import LogisticRegression
+from sklearn.svm import SVC
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import FunctionTransformer, StandardScaler
 
@@ -26,14 +32,56 @@ def _clip(z):
 
 def make_expert(kind="logreg", seed=0):
     if kind == "logreg":
-        clf = LogisticRegression(C=0.1, max_iter=3000, class_weight="balanced")
-    elif kind == "hgb":
-        clf = HistGradientBoostingClassifier(max_iter=200, learning_rate=0.05,
-                                             class_weight="balanced", random_state=seed)
-    else:
-        raise ValueError(kind)
-    return make_pipeline(StandardScaler(), FunctionTransformer(_clip), clf)
+        clf = LogisticRegression(
+            C=0.1,
+            max_iter=3000,
+            class_weight="balanced"
+        )
 
+    elif kind == "hgb":
+        clf = HistGradientBoostingClassifier(
+            max_iter=200,
+            learning_rate=0.05,
+            class_weight="balanced",
+            random_state=seed
+        )
+
+    elif kind == "rf":
+        clf = RandomForestClassifier(
+            n_estimators=200,
+            max_depth=None,
+            min_samples_leaf=2,
+            class_weight="balanced",
+            random_state=seed,
+            n_jobs=-1
+        )
+
+    elif kind == "svm":
+        clf = SVC(
+            C=1.0,
+            kernel="rbf",
+            probability=True,
+            class_weight="balanced",
+            random_state=seed
+        )
+
+    elif kind == "extra":
+        clf = ExtraTreesClassifier(
+            n_estimators=200,
+            min_samples_leaf=2,
+            class_weight="balanced",
+            random_state=seed,
+            n_jobs=-1
+        )
+
+    else:
+        raise ValueError(f"Unknown expert: {kind}")
+
+    return make_pipeline(
+        StandardScaler(),
+        FunctionTransformer(_clip),
+        clf
+    )
 
 def _full_proba(model, X):
     """predict_proba padded to all 3 classes (a fold may miss a class)."""
@@ -157,6 +205,7 @@ class ReliabilityGated(_LateBase):
 
     def fit(self, t):
         pv, pc = self._oof(t)
+        self.oof_pv, self.oof_pc = pv.copy(), pc.copy()
         z = self._z(t, pv, pc)
         self.mu, self.sd = z.mean(0), z.std(0) + 1e-6
         z = np.clip((z - self.mu) / self.sd, -8, 8)
@@ -204,6 +253,350 @@ class ReliabilityGated(_LateBase):
         return p
 
 
+class ReliabilityGatedGuarded(ReliabilityGated):
+    """Reliability gate with an additional out-of-distribution quality penalty."""
+
+    name = "gated_guarded"
+    def __init__(self, kind="logreg", seed=0):
+        super().__init__(kind=kind, seed=seed, use="both", hard_mask=True)
+        self.name = "gated_guarded"
+    def fit(self, t):
+        super().fit(t)
+
+        # Learn normal quality-indicator ranges from training data.
+        # Columns: NaN fraction, flat fraction, clipping fraction, spike level.
+        cols = [0, 1, 2, 5]
+        self.q_cols = cols
+
+        self.q_stats = {}
+        floors = np.array([0.01, 0.02, 0.05, 1.0])
+
+        for key in ("qv", "qc"):
+            q = np.asarray(t[key])[:, cols]
+            median = np.median(q, axis=0)
+            mad = np.median(np.abs(q - median), axis=0)
+
+            # Robust scale with numerical safeguards.
+            scale = np.maximum(1.4826 * mad, floors)
+            self.q_stats[key] = (median, scale)
+
+        return self
+
+    def weights(self, t, pv=None, pc=None):
+        # Start with the original learned gate.
+        w = super().weights(t, pv, pc)
+
+        # Estimate abnormality independently for each sensor.
+        penalties = []
+
+        for key in ("qv", "qc"):
+            q = np.asarray(t[key])[:, self.q_cols]
+            median, scale = self.q_stats[key]
+
+            robust_z = (q - median) / scale
+
+            # Only penalize unusually high degradation indicators.
+            excess = np.maximum(robust_z - 3.0, 0.0)
+            penalties.append(excess.max(axis=1))
+
+        # Apply a conservative penalty to the affected sensor.
+        logits = np.log(w + EPS)
+        logits[:, 0] -= 2.0 * penalties[0]
+        logits[:, 1] -= 2.0 * penalties[1]
+
+        logits -= logits.max(axis=1, keepdims=True)
+        adjusted = np.exp(logits)
+        adjusted /= adjusted.sum(axis=1, keepdims=True)
+
+        return adjusted
+
+class ReliabilityGatedAdaptive(ReliabilityGated):
+    """Gate that learns sensor-specific prediction-error risk."""
+
+    def __init__(self, kind="logreg", seed=0, penalty=4.0):
+        super().__init__(kind=kind, seed=seed, use="both", hard_mask=True)
+        self.name = "gated_adaptive"
+        self.penalty = penalty
+
+    @staticmethod
+    def _risk_features(q, p):
+        return np.hstack([
+            q,
+            _entropy(p),
+            p.max(axis=1, keepdims=True)
+        ])
+
+    def fit(self, t):
+        super().fit(t)
+
+        self.risk_models = {}
+        self.base_error = {}
+
+        for key, p in (
+            ("qv", self.oof_pv),
+            ("qc", self.oof_pc)
+        ):
+            y_pred = np.argmax(p, axis=1)
+            errors = (y_pred != t["y"]).astype(int)
+
+            X = self._risk_features(t[key], p)
+            self.base_error[key] = float(errors.mean())
+
+            # A constant fallback handles datasets with only one error class.
+            if len(np.unique(errors)) < 2:
+                self.risk_models[key] = None
+            else:
+                risk_model = make_pipeline(
+                    StandardScaler(),
+                    LogisticRegression(C=0.5, max_iter=1000)
+                )
+                risk_model.fit(X, errors)
+                self.risk_models[key] = risk_model
+
+        return self
+
+    def weights(self, t, pv=None, pc=None):
+        w = super().weights(t, pv, pc)
+
+        if pv is None:
+            pv, pc = self._probs(t)
+
+        logits = np.log(w + EPS)
+
+        for i, (key, p) in enumerate((
+            ("qv", pv),
+            ("qc", pc)
+        )):
+            model = self.risk_models[key]
+
+            if model is None:
+                predicted_error = np.full(
+                    len(p), self.base_error[key]
+                )
+            else:
+                X = self._risk_features(t[key], p)
+                predicted_error = model.predict_proba(X)[:, 1]
+
+            # Penalize only error risk above the training baseline.
+            excess_risk = np.maximum(
+                predicted_error - self.base_error[key], 0.0
+            )
+
+            normalized_risk = excess_risk / (
+                1.0 - self.base_error[key] + EPS
+            )
+
+            logits[:, i] -= self.penalty * np.clip(
+                normalized_risk, 0.0, 1.0
+            )
+
+        logits -= logits.max(axis=1, keepdims=True)
+        adjusted = np.exp(logits)
+        adjusted /= adjusted.sum(axis=1, keepdims=True)
+
+        return adjusted
+
+
+class ReliabilityGatedHybrid(ReliabilityGatedAdaptive):
+    """Adaptive error-risk gate with clean-data clipping thresholds."""
+
+    def __init__(
+        self,
+        kind="logreg",
+        seed=0,
+        penalty=4.0,
+        clip_penalty=4.0
+    ):
+        super().__init__(
+            kind=kind,
+            seed=seed,
+            penalty=penalty
+        )
+        self.name = "gated_hybrid"
+        self.clip_penalty = clip_penalty
+
+    def fit(self, t):
+        super().fit(t)
+
+        self.clip_thresholds = {}
+
+        # Estimate normal clipping levels from clean training samples.
+        for key in ("qv", "qc"):
+            values = np.asarray(t[key])[:, 2]
+
+            # The normal signal's clipping indicator is very close
+            # to zero. Use a conservative upper bound.
+            self.clip_thresholds[key] = max(
+                float(np.percentile(values, 50)) + 1e-4,
+                1e-4
+            )
+
+        return self
+
+    def weights(self, t, pv=None, pc=None):
+        w = super().weights(t, pv, pc)
+
+        logits = np.log(w + EPS)
+
+        for i, key in enumerate(("qv", "qc")):
+            clip_values = np.asarray(t[key])[:, 2]
+            threshold = self.clip_thresholds[key]
+
+            excess_clip = np.maximum(
+                clip_values - threshold,
+                0.0
+            )
+
+            penalty = self.clip_penalty * np.clip(
+                excess_clip / (1.0 - threshold + EPS),
+                0.0,
+                1.0
+            )
+
+            logits[:, i] -= penalty
+
+        logits -= logits.max(axis=1, keepdims=True)
+
+        adjusted = np.exp(logits)
+        adjusted /= adjusted.sum(axis=1, keepdims=True)
+
+        return adjusted
+
+class ReliabilityGatedQualityRisk(ReliabilityGatedAdaptive):
+    """
+    Adaptive reliability gate with an additional supervised,
+    monotonic clipping-risk estimator.
+
+    Uses OOF prediction errors from training data only.
+    """
+
+    def __init__(
+        self,
+        kind="logreg",
+        seed=0,
+        penalty=4.0,
+        quality_penalty=4.0,
+        min_clip_samples=20
+    ):
+        super().__init__(
+            kind=kind,
+            seed=seed,
+            penalty=penalty
+        )
+
+        self.name = "gated_quality_risk"
+        self.quality_penalty = quality_penalty
+        self.min_clip_samples = min_clip_samples
+
+    def fit(self, t):
+        super().fit(t)
+
+        self.clip_models = {}
+        self.clip_baselines = {}
+
+        for key, probabilities in (
+            ("qv", self.oof_pv),
+            ("qc", self.oof_pc)
+        ):
+            clip_values = np.asarray(t[key])[:, 2]
+
+            errors = (
+                np.argmax(probabilities, axis=1) != t["y"]
+            ).astype(int)
+
+            # Fit only when training data contains enough
+            # variation and enough clipped observations.
+            clipped = clip_values > 1e-4
+
+            if (
+                clipped.sum() >= self.min_clip_samples
+                and len(np.unique(clip_values)) >= 2
+            ):
+                estimator = IsotonicRegression(
+                    increasing=True,
+                    y_min=0.0,
+                    y_max=1.0,
+                    out_of_bounds="clip"
+                )
+
+                estimator.fit(clip_values, errors)
+
+                self.clip_models[key] = estimator
+            else:
+                self.clip_models[key] = None
+
+            self.clip_baselines[key] = float(errors.mean())
+
+        return self
+
+    def weights(self, t, pv=None, pc=None):
+        if pv is None or pc is None:
+            pv, pc = self._probs(t)
+
+        w = super().weights(t, pv, pc)
+
+        logits = np.log(w + EPS)
+
+        for i, (key, probabilities) in enumerate((
+            ("qv", pv),
+            ("qc", pc)
+        )):
+            estimator = self.clip_models[key]
+
+            if estimator is None:
+                continue
+
+            clip_values = np.asarray(t[key])[:, 2]
+
+            clipping_risk = estimator.predict(clip_values)
+
+            # Combine learned error risk with the explicit
+            # clipping-risk estimate conservatively.
+            learned_risk_model = self.risk_models[key]
+
+            if learned_risk_model is not None:
+                features = self._risk_features(
+                    t[key],
+                    probabilities
+                )
+
+                learned_risk = (
+                    learned_risk_model
+                    .predict_proba(features)[:, 1]
+                )
+            else:
+                learned_risk = np.full(
+                    len(probabilities),
+                    self.base_error[key]
+                )
+
+            combined_risk = np.maximum(
+                learned_risk,
+                clipping_risk
+            )
+
+            excess_risk = np.maximum(
+                combined_risk - self.base_error[key],
+                0.0
+            )
+
+            normalized_risk = excess_risk / (
+                1.0 - self.base_error[key] + EPS
+            )
+
+            logits[:, i] -= self.quality_penalty * np.clip(
+                normalized_risk,
+                0.0,
+                1.0
+            )
+
+        logits -= logits.max(axis=1, keepdims=True)
+
+        adjusted = np.exp(logits)
+        adjusted /= adjusted.sum(axis=1, keepdims=True)
+
+        return adjusted
+
 def model_zoo(kind="logreg", seed=0):
     return [
         SingleSensor("vib", kind, seed),
@@ -212,8 +605,11 @@ def model_zoo(kind="logreg", seed=0):
         LateAverage(kind, seed),
         LateStacked(kind, seed),
         ReliabilityGated(kind, seed, use="both"),
+        ReliabilityGatedGuarded(kind, seed),
+        ReliabilityGatedAdaptive(kind, seed),
+        ReliabilityGatedQualityRisk(kind, seed),
+        ReliabilityGatedHybrid(kind, seed),
     ]
-
 
 def ablation_zoo(kind="logreg", seed=0):
     return [

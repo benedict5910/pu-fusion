@@ -144,7 +144,74 @@ def current_features(c, fs: int, rpm: float) -> np.ndarray:
 QUALITY_NAMES = ["nan_frac", "flat_frac", "clip_frac", "log_rms", "flatness", "spike_db", "dominance"]
 
 
+
 def quality_indicators(x, fs: int) -> np.ndarray:
+    """Label-free health indicators using conservative channel aggregation."""
+    x = np.asarray(x, dtype=np.float64)
+    x = x.reshape(-1, x.shape[-1]) if x.ndim > 1 else x[None]
+
+    rows = []
+
+    for ch in x:
+        nan_frac = float(np.mean(~np.isfinite(ch)))
+        ch = _clean(ch)
+
+        d = np.abs(np.diff(ch))
+        scale = np.std(ch) + EPS
+
+        flat_frac = float(
+            np.mean(d < 1e-6 * max(scale, 1e-3))
+        )
+
+        amax = np.max(np.abs(ch)) + EPS
+        clip_frac = (
+            float(np.mean(np.abs(ch) >= 0.999 * amax))
+            if np.std(ch) > EPS else 1.0
+        )
+
+        log_rms = float(
+            np.log10(np.sqrt(np.mean(ch ** 2)) + 1e-9)
+        )
+
+        f, psd = signal.welch(
+            ch, fs=fs, nperseg=min(2048, len(ch))
+        )
+        psd = psd + EPS
+
+        flatness = float(
+            np.exp(np.mean(np.log(psd))) / np.mean(psd)
+        )
+
+        med = np.median(ch)
+        mad = np.median(np.abs(ch - med)) * 1.4826 + EPS
+
+        spike_db = _db(
+            np.max(np.abs(ch - med)), mad
+        )
+
+        dominance = float(psd.max() / psd.sum())
+
+        rows.append([
+            nan_frac,
+            flat_frac,
+            clip_frac,
+            log_rms,
+            flatness,
+            spike_db,
+            dominance
+        ])
+
+    q = np.asarray(rows)
+
+    # Conservative aggregation:
+    # retain the worst channel for failure-related indicators.
+    result = np.mean(q, axis=0)
+
+    result[0:3] = np.max(q[:, 0:3], axis=0)
+    result[5] = np.max(q[:, 5])
+
+    return result.astype(np.float32)
+
     """Label-free health indicators of a sensor channel (or stacked channels)."""
     x = np.asarray(x, dtype=np.float64)
     x = x.reshape(-1, x.shape[-1]) if x.ndim > 1 else x[None]
